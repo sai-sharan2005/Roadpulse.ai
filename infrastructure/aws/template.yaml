@@ -1,0 +1,244 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AI-Powered Smart Road Safety and Real-Time Traffic Incident Detection & Reporting System
+  Complete AWS Serverless Cloud Architecture (S3, Lambda, Rekognition, DynamoDB, SNS, Cognito, API Gateway)
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 512
+    Runtime: nodejs20.x
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref IncidentsTable
+        BUCKET_NAME: !Ref EvidenceBucket
+        SNS_TOPIC_ARN: !Ref CriticalAlertsTopic
+        AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
+
+Resources:
+  # =================================================================
+  # 1. Amazon DynamoDB - Incidents Ledger & GSIs
+  # =================================================================
+  IncidentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: RoadSafety-Incidents-Prod
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+        - AttributeName: severity
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: timestamp
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: SeverityIndex
+          KeySchema:
+            - AttributeName: severity
+              KeyType: HASH
+            - AttributeName: timestamp
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # =================================================================
+  # 2. Amazon S3 - Evidence Storage Bucket
+  # =================================================================
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "roadsafety-evidence-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, POST, HEAD]
+            AllowedOrigins: ['*']
+            MaxAge: 3600
+
+  # =================================================================
+  # 3. Amazon Cognito - User Directory & RBAC
+  # =================================================================
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: RoadSafety-UserPool
+      AutoVerifiedAttributes:
+        - email
+      Schema:
+        - Name: role
+          AttributeDataType: String
+          Mutable: true
+
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: RoadSafety-WebClient
+      UserPoolId: !Ref CognitoUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  # =================================================================
+  # 4. Amazon SNS - Critical Incident Alert Topic
+  # =================================================================
+  CriticalAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: RoadSafety-Critical-Alerts
+      DisplayName: Road Safety Emergency Alerts
+
+  # =================================================================
+  # 5. Amazon API Gateway - HTTP API
+  # =================================================================
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        AllowOrigins:
+          - '*'
+
+  # =================================================================
+  # 6. AWS Lambda Functions
+  # =================================================================
+  CreateIncidentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../../lambda/createIncident/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref IncidentsTable
+        - S3CrudPolicy:
+            BucketName: !Ref EvidenceBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt CriticalAlertsTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - rekognition:DetectLabels
+                - rekognition:DetectProtectiveEquipment
+              Resource: "*"
+      Events:
+        CreateIncident:
+          Type: HttpApi
+          Properties:
+            Path: /v1/incidents
+            Method: POST
+            ApiId: !Ref HttpApi
+
+  GetIncidentsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../../lambda/getIncidents/
+      Handler: index.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref IncidentsTable
+      Events:
+        GetIncidents:
+          Type: HttpApi
+          Properties:
+            Path: /v1/incidents
+            Method: GET
+            ApiId: !Ref HttpApi
+
+  UpdateIncidentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../../lambda/updateIncident/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref IncidentsTable
+      Events:
+        UpdateIncident:
+          Type: HttpApi
+          Properties:
+            Path: /v1/incidents/{id}
+            Method: PATCH
+            ApiId: !Ref HttpApi
+
+  AnalyzeIncidentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../../lambda/analyzeIncident/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - rekognition:DetectLabels
+                - rekognition:DetectProtectiveEquipment
+              Resource: "*"
+      Events:
+        AnalyzeIncident:
+          Type: HttpApi
+          Properties:
+            Path: /v1/analyze
+            Method: POST
+            ApiId: !Ref HttpApi
+
+  SnsNotifierFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../../lambda/notifications/
+      Handler: index.handler
+      Policies:
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt CriticalAlertsTopic.TopicName
+      Events:
+        SendAlert:
+          Type: HttpApi
+          Properties:
+            Path: /v1/sns-alert
+            Method: POST
+            ApiId: !Ref HttpApi
+
+Outputs:
+  ApiEndpoint:
+    Description: HTTP API Gateway Endpoint URL
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  S3BucketName:
+    Description: Evidence Media S3 Bucket Name
+    Value: !Ref EvidenceBucket
+  DynamoDBTableName:
+    Description: Incidents DynamoDB Table Name
+    Value: !Ref IncidentsTable
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref CognitoUserPool
+  SnsTopicArn:
+    Description: Critical Alerts SNS Topic ARN
+    Value: !Ref CriticalAlertsTopic
